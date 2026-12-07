@@ -218,56 +218,41 @@ async function handleAuthCallback(request, env) {
   });
 }
 
+const SIGNOFF_SECTIONS = ['overview', 'agreement', 'policies', 'nda', 'completion'];
+const SIGNOFF_ORGS = ['Sigma Hideout Development Group', 'Aleph Corporation/Auzora Development', 'Sunnybasin', 'Ragdulls'];
 async function handleTeamSignoff(request, env) {
   const session = await getSession(request, env);
   if (!session) return jsonResponse({ error: 'Discord login required.' }, 401);
-
   const key = TEAM_SIGNOFF_PREFIX + session.discordId;
-  if (request.method === 'GET') {
-    const raw = await env.GALLERY_KV.get(key);
-    let record = {};
-    try { record = raw ? JSON.parse(raw) : {}; } catch {}
-    return jsonResponse({
-      user: { id: session.discordId, username: session.username, avatar: session.avatar },
-      signoffs: record
-    });
+  const raw = await env.GALLERY_KV.get(key);
+  const record = raw ? JSON.parse(raw) : {};
+  const organization = record.overview?.organization || '';
+  if (request.method === 'GET') return jsonResponse({ user: { id: session.discordId, username: session.username, avatar: session.avatar }, signoffs: record, organization });
+  let body;
+  try { body = await request.json(); } catch { return jsonResponse({ error: 'Invalid request.' }, 400); }
+  const index = SIGNOFF_SECTIONS.indexOf(body?.section);
+  if (index < 0) return jsonResponse({ error: 'Unknown section.' }, 400);
+  if (SIGNOFF_SECTIONS.slice(0,index).some(id => !record[id]) || (index > 0 && !organization)) return jsonResponse({ error: 'Complete the previous sections and select an organization first.' }, 400);
+  if (record[body.section] && !(index === 0 && !organization)) return jsonResponse({ ok: true, signoffs: record, organization });
+  const entry = { accepted: true, acceptedAt: new Date().toISOString(), discordId: session.discordId, usernameAtSigning: session.username };
+  if (index === 1 || index === 4) {
+    const name = typeof body.printedUsername === 'string' ? body.printedUsername.trim().replace(/^@/, '') : '';
+    if (!name || name.toLowerCase() !== String(session.username).toLowerCase()) return jsonResponse({ error: 'Enter your authenticated Discord username.' }, 400);
+    const png = body.signatureImage;
+    if (typeof png !== 'string' || png.length > 2000000 || !/^data:image\/png;base64,iVBORw0KGgo[A-Za-z0-9+/]*={0,2}$/.test(png)) return jsonResponse({ error: 'Draw a valid signature (maximum 2 MB encoded).' }, 400);
+    entry.printedUsername = name;
+    entry.signatureImage = png;
+  } else {
+    if (body.acknowledged !== true) return jsonResponse({ error: 'Please check the acknowledgment box.' }, 400);
+    entry.acknowledged = true;
+    if (index === 0) {
+      if (!SIGNOFF_ORGS.includes(body.organization)) return jsonResponse({ error: 'Select a valid organization.' }, 400);
+      entry.organization = body.organization;
+    }
   }
-
-  if (request.method === 'POST') {
-    let body;
-    try { body = await request.json(); } catch { return jsonResponse({ error: 'Invalid request.' }, 400); }
-    const allowed = ['overview', 'agreement', 'policies', 'nda'];
-    if (!allowed.includes(body.section)) return jsonResponse({ error: 'Unknown section.' }, 400);
-
-    const printedUsername = typeof body.printedUsername === 'string' ? body.printedUsername.trim().replace(/^@/, '') : '';
-    const typedSignature = typeof body.typedSignature === 'string' ? body.typedSignature.trim() : '';
-    if (!printedUsername || printedUsername.length > 80) {
-      return jsonResponse({ error: 'Please enter your Discord username.' }, 400);
-    }
-    if (printedUsername.toLowerCase() !== String(session.username || '').toLowerCase()) {
-      return jsonResponse({ error: 'The printed username must match your authenticated Discord username (@' + session.username + ').' }, 400);
-    }
-    if (typedSignature.length < 1 || typedSignature.length > 120) {
-      return jsonResponse({ error: 'Please type a signature between 1 and 120 characters.' }, 400);
-    }
-
-    const raw = await env.GALLERY_KV.get(key);
-    let record = {};
-    try { record = raw ? JSON.parse(raw) : {}; } catch {}
-    if (!record[body.section]) {
-      record[body.section] = {
-        accepted: true,
-        printedUsername,
-        typedSignature,
-        acceptedAt: new Date().toISOString(),
-        discordId: session.discordId,
-        usernameAtSigning: session.username
-      };
-      await env.GALLERY_KV.put(key, JSON.stringify(record));
-    }
-    return jsonResponse({ ok: true, signoffs: record });
-  }
-  return new Response('Method not allowed', { status: 405 });
+  record[body.section] = entry;
+  await env.GALLERY_KV.put(key, JSON.stringify(record));
+  return jsonResponse({ ok: true, signoffs: record, organization: record.overview?.organization || '' });
 }
 
 async function handleTeamSignoffAdmin(request, env) {
@@ -275,6 +260,25 @@ async function handleTeamSignoffAdmin(request, env) {
   if (!session) return jsonResponse({ error: 'Discord login required.' }, 401);
   if (!isAuthorizedAdmin(session.discordId, env)) {
     return jsonResponse({ error: 'Not authorized.' }, 403);
+  }
+
+  if (request.method === 'DELETE') {
+    let body;
+    try { body = await request.json(); } catch { return jsonResponse({ error: 'Invalid request.' }, 400); }
+    if (!/^\d{17,20}$/.test(body?.discordId || '') || (body.section !== undefined && !SIGNOFF_SECTIONS.includes(body.section))) return jsonResponse({ error: 'Invalid record or section.' }, 400);
+    const key = TEAM_SIGNOFF_PREFIX + body.discordId;
+    if (!body.section) await env.GALLERY_KV.delete(key);
+    else {
+      const raw = await env.GALLERY_KV.get(key);
+      if (raw) {
+        const record = JSON.parse(raw);
+        delete record[body.section];
+        delete record.completion;
+        if (Object.keys(record).length) await env.GALLERY_KV.put(key, JSON.stringify(record));
+        else await env.GALLERY_KV.delete(key);
+      }
+    }
+    return jsonResponse({ ok: true });
   }
 
   const users = [];
@@ -291,6 +295,7 @@ async function handleTeamSignoffAdmin(request, env) {
         return {
           discordId,
           username: firstRecord.usernameAtSigning || firstRecord.printedUsername || 'Unknown user',
+          organization: signoffs.overview?.organization || '',
           signoffs
         };
       } catch { return null; }
@@ -1371,7 +1376,7 @@ export default {
         return await handleTeamSignoff(request, env);
       }
 
-      if (pathname === '/api/team-signoff/admin' && request.method === 'GET') {
+      if (pathname === '/api/team-signoff/admin' && ['GET', 'DELETE'].includes(request.method)) {
         return await handleTeamSignoffAdmin(request, env);
       }
 
